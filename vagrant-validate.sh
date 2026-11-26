@@ -459,12 +459,15 @@ YAML
             errors=$((errors + 1))
         fi
     done
-    # k8s 独立 containerd 验证
+    # k8s 独立 containerd/service/config 验证
     local k8s_ctrd_ok
     k8s_ctrd_ok=$(ssh ${SSH_OPTS} ${SSH_USER}@${NODE1_IP} \
-        'systemctl is-active --quiet containerd-k8s && ls /var/lib/containerd-k8s/ 2>/dev/null | head -1 | grep -q . && echo OK || echo FAIL' 2>/dev/null)
+        'systemctl is-active --quiet containerd-k8s &&
+         systemctl cat containerd-k8s | grep -Fq -- "--config /etc/containerd-k8s/config.toml" &&
+         grep -Fq "/etc/containerd-k8s/certs.d" /etc/containerd-k8s/config.toml &&
+         ls /var/lib/containerd-k8s/ 2>/dev/null | head -1 | grep -q . && echo OK || echo FAIL' 2>/dev/null)
     if [ "${k8s_ctrd_ok}" == "OK" ]; then
-        ok "k8s containerd (containerd-k8s.service + /var/lib/containerd-k8s) 隔离正常"
+        ok "k8s containerd (containerd-k8s.service + /etc/containerd-k8s + /var/lib/containerd-k8s) 隔离正常"
     else
         fail "k8s containerd isolation broken"
         errors=$((errors + 1))

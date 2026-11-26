@@ -18,10 +18,13 @@ function config_containerd() {
         -e "s#^state = ['\"].*['\"]#state = '${containerd_state}'#" \
         -e "s|/run/containerd/containerd.sock|${containerd_socket}|g" \
         -e "s|/run/containerd/containerd.sock.ttrpc|${containerd_state}/containerd.sock.ttrpc|g" \
+        -e "s#config_path = '/etc/containerd/certs.d:/etc/docker/certs.d'#config_path = '${containerd_certs_path}'#" \
         -e "s#registry.k8s.io/pause:[0-9.]*#${registry}/k8s/pause:${pause_version}#g" \
         -e "s#level = ''#level = 'error'#g" \
         -e "s#device_ownership_from_security_context = false#device_ownership_from_security_context = true#g" \
         "${tmp_dir}/config.toml"
+    grep -Fq "config_path = '${containerd_certs_path}'" "${tmp_dir}/config.toml" ||
+        error "containerd config_path rewrite failed"
     echo -e "server = \"https://${registry}\"\n\n[host.\"https://${registry}\"]\n  capabilities = [\"pull\", \"resolve\", \"push\"]\n  ca = \"${cert_path}/ca.pem\"" >"${tmp_dir}/hosts.toml"
 
     # 基于 nerdctl-full 自带的 containerd.service 创建独立 unit, 避免与 Docker 的 containerd.service 冲突
@@ -29,8 +32,12 @@ function config_containerd() {
     command2="mkdir -p /etc/systemd/system
 cp /usr/local/lib/systemd/system/containerd.service /etc/systemd/system/${containerd_service}.service 2>/dev/null \\
   || cp /usr/lib/systemd/system/containerd.service /etc/systemd/system/${containerd_service}.service
-# 移除 ExecStart 中的 --config 参数, 让 containerd 读取默认 /etc/containerd/config.toml
-sed -i 's# ExecStart=/usr/local/bin/containerd .*# ExecStart=/usr/local/bin/containerd#' /etc/systemd/system/${containerd_service}.service
+# 显式加载 K8s 专用配置, 不读取 /etc/containerd/config.toml
+sed -i 's#^ExecStart=.*/containerd.*#ExecStart=/usr/local/bin/containerd --config ${containerd_config_path}#' /etc/systemd/system/${containerd_service}.service
+grep -Fq -- '--config ${containerd_config_path}' /etc/systemd/system/${containerd_service}.service || {
+  echo 'containerd-k8s.service does not use ${containerd_config_path}' >&2
+  exit 1
+}
 # 追加 LimitNOFILE 655360 (若 ExecStart 行已有 LimitCORE=infinity, 则追加到其后)
 grep -q 'LimitNOFILE' /etc/systemd/system/${containerd_service}.service || \\
   sed -i '/^LimitCORE=infinity$/aLimitNOFILE=655360' /etc/systemd/system/${containerd_service}.service
@@ -44,9 +51,9 @@ systemctl restart ${containerd_service}"
 
     for ((i = 0; i < num; i++)); do
         if
-            remote_exec ${args[${i}]} "mkdir -p /etc/containerd/certs.d/${registry}" &&
-                remote_cp "${tmp_dir}/config.toml" ${args[${i}]}:/etc/containerd/config.toml &&
-                remote_cp "${tmp_dir}/hosts.toml" ${args[${i}]}:/etc/containerd/certs.d/${registry}/hosts.toml
+            remote_exec ${args[${i}]} "mkdir -p ${containerd_config_dir} ${containerd_certs_path}/${registry}" &&
+                remote_cp "${tmp_dir}/config.toml" ${args[${i}]}:${containerd_config_path} &&
+                remote_cp "${tmp_dir}/hosts.toml" ${args[${i}]}:${containerd_certs_path}/${registry}/hosts.toml
         then
             if remote_exec ${args[${i}]} "${command2}"; then
                 success "${args[${i}]} containerd service started"

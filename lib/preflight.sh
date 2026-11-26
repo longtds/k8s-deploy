@@ -127,8 +127,8 @@ echo ${kver_prefix}:\$(uname -r)"
 
 # 检测节点是否已有 Docker/containerd 在运行, 提示共存注意事项
 # 当前部署使用独立 containerd root/state/service 与已有 Docker 隔离, 但:
-#   - /etc/containerd/config.toml 会被覆盖为 k8s containerd 配置
-#   - 卸载后 Docker 自带的 containerd 可能需要重新拉起 (被同名 service 抢占)
+#   - K8s containerd 使用独立配置 /etc/containerd-k8s/config.toml
+#   - 不修改 /etc/containerd/config.toml
 function check_existing_docker() {
     h2 "check existing docker/containerd"
 
@@ -153,10 +153,11 @@ if systemctl is-active --quiet docker.service 2>/dev/null; then echo DOCKER_ACTI
     if [ ${any_found} -ne 0 ]; then
         note "k8s containerd uses isolated paths (${containerd_root}, ${containerd_state})"
         note "to coexist with Docker, but please be aware:"
-        note "  1. /etc/containerd/config.toml will be overwritten with k8s settings"
-        note "  2. Docker's containerd.service may be masked — after uninstall, run:"
-        note "     systemctl start containerd.service docker.service"
-        note "  3. Docker's container/ images/ volumes are NOT affected by k8s uninstall"
+        note "  1. k8s config is written to ${containerd_config_path}"
+        note "  2. /etc/containerd/config.toml and Docker's service are not modified"
+        note "  3. if the distro Docker runtime is affected by binary paths, run:"
+        note "     systemctl restart containerd.service docker.service"
+        note "  4. Docker's containers/ images/ volumes are NOT affected by k8s uninstall"
     else
         success "no existing docker/containerd detected"
     fi

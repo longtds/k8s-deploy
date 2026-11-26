@@ -38,6 +38,9 @@
 * kubeproxy_mode选择iptables或nftables(默认nftables, 节点内核需 >= 5.13)
 * 配置部署节点root免密登录所有节点
 * 执行 ./deploy.sh install
+* 与已有 Docker/containerd 共存时，K8s 使用独立的 `containerd-k8s.service`、
+  `/etc/containerd-k8s/config.toml` 和 `/etc/containerd-k8s/certs.d/`，
+  不会改写系统默认的 `/etc/containerd/config.toml`
 
 ## bootstrap token
 * config.ini中kube_token留空时，首次install自动生成随机token并保存到pki/kube_token

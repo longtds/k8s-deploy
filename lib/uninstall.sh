@@ -130,7 +130,9 @@ function delete_config() {
     num=$#
 
     command="rm ${conf_path} -rf
-rm /etc/{containerd,cni,crictl.yaml} -rf
+rm ${containerd_config_dir} -rf
+rm /etc/cni -rf
+rm /etc/crictl.yaml -f
 rm /etc/sysctl.d/kubernetes.conf -rf
 rm /etc/modules-load.d/kubernetes.conf -rf"
     for ((i = 0; i < num; i++)); do
