@@ -94,7 +94,8 @@ function config_system() {
     done
 
     # sysctl
-    command="cat >/etc/sysctl.d/k8s.conf <<EOF
+    command="modprobe br_netfilter nf_conntrack 2>/dev/null || true
+cat >/etc/sysctl.d/k8s.conf <<EOF
 fs.inotify.max_user_watches = 65536
 fs.file-max = 107374181600
 vm.panic_on_oom = 0
@@ -164,7 +165,8 @@ sed -ri 's/.*swap.*/#&/' /etc/fstab"
     # nofile
     command="ulimit -SHn 65536
 ulimit -SHu 65536
-cat > /etc/security/limits.conf <<EOF
+mkdir -p /etc/security/limits.d
+cat > /etc/security/limits.d/kubernetes.conf <<EOF
 * soft nofile 65536
 * hard nofile 65536
 * soft nproc 32768
@@ -175,15 +177,16 @@ EOF"
 
     for ((i = 0; i < num; i++)); do
         if remote_exec ${args[${i}]} "${command}"; then
-            success "${args[${i}]} /etc/security/limits.conf"
+            success "${args[${i}]} /etc/security/limits.d/kubernetes.conf"
         fi
     done
 
-    command="if [ -f /etc/systemd/system.conf ]; then
-    sed -i 's/.*DefaultLimitNOFILE=.*/DefaultLimitNOFILE=65536/' /etc/systemd/system.conf
-elif [ -f /lib/systemd/system.conf ]; then
-    sed -i 's/.*DefaultLimitNOFILE=.*/DefaultLimitNOFILE=65536/' /lib/systemd/system.conf
-fi
+    command="mkdir -p /etc/systemd/system.conf.d
+cat > /etc/systemd/system.conf.d/kubernetes.conf <<EOF
+[Manager]
+DefaultLimitNOFILE=65536
+DefaultLimitNPROC=infinity
+EOF
 systemctl daemon-reload"
 
     for ((i = 0; i < num; i++)); do
@@ -226,45 +229,23 @@ echo 'Asia/Shanghai' >/etc/timezone"
         fi
     fi
 
-    # k8s modules
-    command="cat > /etc/modules-load.d/kubernetes.conf <<EOF
-overlay
-bridge
-br_netfilter
-nf_conntrack
-nf_conntrack_ipv4
-nf_nat
-nf_nat_ipv4
-nf_nat_redirect
-nf_tables
-nf_defrag_ipv4
-nft_ct
-nft_nat
-nft_socket
-nft_tproxy
-nft_redir
-ip_tables
-ip_set
-ip_set_hash_ip
-iptable_mangle
-iptable_nat
-iptable_raw
-x_tables
-xt_REDIRECT
-xt_connmark
-xt_conntrack
-xt_mark
-xt_owner
-xt_tcpudp
-xt_multiport
-ip_vs
-ip_vs_rr
-ip_vs_wrr
-ip_vs_sh
-ip_vs_lc
-EOF
+    # k8s modules: 旧内核已移除 nf_conntrack_ipv4/nf_nat_ipv4 等别名,
+    # 缺少非核心模块时只告警, 不阻断部署
+    local k8s_modules="overlay br_netfilter nf_conntrack nf_nat nf_tables ip_tables ip_set"
+    if [ "${kubeproxy_mode}" == "ipvs" ]; then
+        k8s_modules+=" ip_vs ip_vs_rr ip_vs_wrr ip_vs_sh"
+    fi
+    command=": > /etc/modules-load.d/kubernetes.conf
+for m in ${k8s_modules}; do
+  if modprobe \"\$m\" 2>/dev/null; then
+    echo \"\$m\" >> /etc/modules-load.d/kubernetes.conf
+  else
+    echo \"warn: kernel module \$m unavailable, skip\" >&2
+  fi
+done
 systemctl daemon-reload
-systemctl restart systemd-modules-load.service"
+systemctl restart systemd-modules-load.service >/dev/null 2>&1 || \
+  echo 'warn: systemd-modules-load restart failed' >&2"
 
     for ((i = 0; i < num; i++)); do
         if remote_exec ${args[${i}]} "${command}"; then

@@ -1,7 +1,7 @@
 #!/bin/bash
 # shellcheck disable=SC2086,SC2206,SC1091,SC2154
 #
-# Vagrant 三节点部署验证脚本
+# Vagrant 集群部署验证脚本
 #
 # 用法:
 #   ./vagrant-validate.sh [选项]
@@ -9,7 +9,7 @@
 # 选项:
 #   --skip-build    跳过构建, 直接使用 target/ 下已有的离线包
 #   --no-destroy    验证结束后不销毁 VM (默认验证完即 vagrant destroy)
-#   --test-addnode  验证 addnode 流程 (会临时启 node4)
+#   --test-addnode  验证 addnode 流程 (会额外启动 node4/node5)
 #   --test-uninstall 验证 uninstall 流程 (install 后执行卸载再重装)
 #   --debug         开启 deploy.sh 远程 DEBUG 日志
 #   --proxy URL     构建代理 (如 http://127.0.0.1:10808)
@@ -35,6 +35,12 @@ NODE1_IP="192.168.121.11"
 NODE2_IP="192.168.121.12"
 NODE3_IP="192.168.121.13"
 ALL_NODE_IPS=("${NODE1_IP}" "${NODE2_IP}" "${NODE3_IP}")
+ADDNODE_IPS=("192.168.121.14" "192.168.121.15")
+ALL_VAGRANT_IPS=("${ALL_NODE_IPS[@]}")
+K8S_REGISTRY="${NODE1_IP}:5000"
+K8S_DOMAIN=$(sed -n 's/^domain=//p' "${REPO_DIR}/config.ini" 2>/dev/null | head -1)
+ADDNODE_HOSTNAMES=("node4.${K8S_DOMAIN:-k8s.local}" "node5.${K8S_DOMAIN:-k8s.local}")
+BUSYBOX_IMAGE="${K8S_REGISTRY}/k8s/busybox:latest"
 SSH_USER="root"
 SSH_PORT="22"
 SSH_KEY="${HOME}/.ssh/id_ed25519"
@@ -70,6 +76,11 @@ while [[ $# -gt 0 ]]; do
     *) echo "unknown option: $1"; exit 1 ;;
     esac
 done
+
+if [ ${TEST_ADDNODE} -eq 1 ]; then
+    export K8S_VAGRANT_ADDNODE=1
+    ALL_VAGRANT_IPS+=("${ADDNODE_IPS[@]}")
+fi
 
 # ==================== 日志 ====================
 
@@ -137,7 +148,7 @@ step_build() {
 # ==================== Vagrant 启动 ====================
 
 step_vagrant_up() {
-    log "启动 Vagrant 三节点集群"
+    log "启动 Vagrant 集群 (${#ALL_VAGRANT_IPS[@]} 节点)"
     cd "${REPO_DIR}"
     vagrant destroy -f 2>/dev/null || true
     vagrant up 2>&1 | tee /tmp/vagrant-validate-up.log
@@ -145,11 +156,11 @@ step_vagrant_up() {
     # Vagrantfile 可能在 provision 中升级内核并 reboot
     # 等待所有节点 SSH 可达
     log "等待节点 SSH 可达 (最长 ${VM_READY_TIMEOUT}s)"
-    wait_for_ssh "${ALL_NODE_IPS[@]}" "${VM_READY_TIMEOUT}"
+    wait_for_ssh "${ALL_VAGRANT_IPS[@]}" "${VM_READY_TIMEOUT}"
 
     # 检测是否发生了内核升级重启, 额外等待
     local rebooted=0
-    for ip in "${ALL_NODE_IPS[@]}"; do
+    for ip in "${ALL_VAGRANT_IPS[@]}"; do
         # provision 脚本输出 "kernel upgraded" 时会 reboot; 检查 uptime
         local uptime_str
         uptime_str=$(ssh ${SSH_OPTS} ${SSH_USER}@${ip} 'cat /proc/uptime' 2>/dev/null | awk '{print $1}')
@@ -164,14 +175,17 @@ step_vagrant_up() {
 
     if [ ${rebooted} -eq 1 ]; then
         sleep 30
-        wait_for_ssh "${ALL_NODE_IPS[@]}" 60
+        wait_for_ssh "${ALL_VAGRANT_IPS[@]}" 60
     fi
 
-    ok "all 3 nodes are SSH reachable"
+    ok "all ${#ALL_VAGRANT_IPS[@]} nodes are SSH reachable"
 
-    # 验证 node1 可免密登录 node2/node3 (deploy.sh 依赖)
-    log "验证 node1 → node2/node3 SSH 免密"
-    for peer in "${NODE2_IP}" "${NODE3_IP}"; do
+    # 验证 node1 可免密登录其他节点 (deploy.sh 依赖)
+    log "验证 node1 → 其他节点 SSH 免密"
+    for peer in "${ALL_VAGRANT_IPS[@]}"; do
+        if [ "${peer}" == "${NODE1_IP}" ]; then
+            continue
+        fi
         if ! ssh ${SSH_OPTS} ${SSH_USER}@${NODE1_IP} \
             "ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null ${SSH_USER}@${peer} 'echo ok'" 2>/dev/null | grep -q ok; then
             die "node1 cannot passwordless-SSH to ${peer}; check Vagrantfile provision"
@@ -185,9 +199,26 @@ step_vagrant_up() {
 # 在部署前启动 Docker 标记容器, 部署后验证仍存活
 step_docker_marker() {
     log "启动 Docker 标记容器 (deploy 前)"
-    for ip in "${ALL_NODE_IPS[@]}"; do
-        if ssh ${SSH_OPTS} ${SSH_USER}@${ip} \
-            'docker run -d --name k8s-coexist-test --restart always alpine:3.20 sleep 36000 >/dev/null 2>&1 || docker start k8s-coexist-test 2>/dev/null || true; docker ps --filter name=k8s-coexist-test --format "{{.Names}} {{.Status}}"'; then
+    for ip in "${ALL_VAGRANT_IPS[@]}"; do
+        # 用节点自身的 sleep + 动态库现场构造镜像, 避免依赖 Docker Hub
+        if ssh ${SSH_OPTS} ${SSH_USER}@${ip} 'bash -s' <<'REMOTE'
+set -euo pipefail
+root=/tmp/k8s-docker-marker
+rm -rf "${root}"
+mkdir -p "${root}/bin"
+sleep_bin=$(command -v sleep)
+cp -L "${sleep_bin}" "${root}/bin/sleep"
+while IFS= read -r lib; do
+    [ -n "${lib}" ] || continue
+    mkdir -p "${root}$(dirname "${lib}")"
+    cp -L "${lib}" "${root}${lib}"
+done < <(ldd "${sleep_bin}" 2>/dev/null | awk '{for (i=1; i<=NF; i++) if ($i ~ /^\//) print $i}' | sort -u)
+tar -C "${root}" -cf - . | docker import - k8s-coexist-test:local >/dev/null
+docker rm -f k8s-coexist-test >/dev/null 2>&1 || true
+docker run -d --name k8s-coexist-test --restart always k8s-coexist-test:local /bin/sleep 36000 >/dev/null
+docker ps --filter name=k8s-coexist-test --format "{{.Names}} {{.Status}}"
+REMOTE
+        then
             ok "${ip}: Docker marker started"
         else
             warn "${ip}: Docker marker failed, continuing anyway"
@@ -247,7 +278,7 @@ step_health_check() {
     # --- 2. Pod 状态 ---
     log "[2/8] 检查所有 Pod Running"
     local not_running
-    not_running=$(kubectl get pod -A --no-headers 2>/dev/null | awk '$3 != "Running" && $3 != "Completed" {print}')
+    not_running=$(kubectl get pod -A --no-headers 2>/dev/null | awk '$4 != "Running" && $4 != "Completed" {print}')
     if [ -z "${not_running}" ]; then
         ok "all pods Running"
     else
@@ -273,7 +304,7 @@ step_health_check() {
     # --- 4. CoreDNS ---
     log "[4/8] 检查 CoreDNS 解析"
     local coredns_pods
-    coredns_pods=$(kubectl get pod -n kube-system -l k8s-app=kube-dns --no-headers 2>/dev/null | awk '$3 == "Running" {count++} END {print count+0}')
+    coredns_pods=$(kubectl get pod -n kube-system -l k8s-app=kube-dns --no-headers 2>/dev/null | awk '$4 == "Running" {count++} END {print count+0}')
     if [ "${coredns_pods}" -ge 1 ]; then
         ok "CoreDNS pods Running (${coredns_pods})"
     else
@@ -283,21 +314,17 @@ step_health_check() {
 
     # DNS 解析测试: 创建临时 pod 执行 nslookup
     log "  DNS 解析测试..."
-    if kubectl run dns-test --image=registry.k8s.io/pause:3.10.1 --restart=Never --command -- sleep 60 2>/dev/null; then
-        sleep 3
+    if kubectl run dns-test --image="${BUSYBOX_IMAGE}" --image-pull-policy=IfNotPresent \
+        --restart=Never --command -- sleep 60 2>/dev/null; then
         local nslookup_out
-        nslookup_out=$(kubectl exec dns-test -- nslookup kubernetes.default 2>/dev/null || true)
-        if echo "${nslookup_out}" | grep -q 'Name:.*kubernetes.default'; then
+        if kubectl wait --for=condition=Ready pod/dns-test --timeout=120s >/dev/null 2>&1; then
+            nslookup_out=$(kubectl exec dns-test -- nslookup kubernetes.default 2>/dev/null || true)
+        fi
+        if echo "${nslookup_out:-}" | grep -q 'Name:.*kubernetes.default'; then
             ok "DNS resolution: kubernetes.default resolved"
         else
-            # pause 镜像可能没有 nslookup, 用 node 上 dig/curl 替代
-            local dig_out
-            dig_out=$(ssh ${SSH_OPTS} ${SSH_USER}@${NODE1_IP} 'echo "kubernetes.default" | CONTAINERD_ADDRESS=/run/containerd-k8s/containerd.sock /usr/local/bin/nerdctl run --rm --network host registry.k8s.io/coredns/coredns:latest -short 2>/dev/null || echo "skip"' 2>/dev/null || echo "skip")
-            if [ "${dig_out}" != "skip" ] && echo "${dig_out}" | grep -qE '[0-9]+\.[0-9]+'; then
-                ok "DNS resolution via coredns container: ${dig_out}"
-            else
-                warn "DNS test inconclusive (pause image has no nslookup), skipping"
-            fi
+            fail "DNS resolution failed"
+            errors=$((errors + 1))
         fi
         kubectl delete pod dns-test --force --grace-period=0 2>/dev/null || true
     else
@@ -307,7 +334,7 @@ step_health_check() {
     # --- 5. Calico / CNI ---
     log "[5/8] 检查 Calico CNI"
     local calico_pods
-    calico_pods=$(kubectl get pod -n kube-system -l k8s-app=calico-node --no-headers 2>/dev/null | awk '$3 == "Running" {count++} END {print count+0}')
+    calico_pods=$(kubectl get pod -n kube-system -l k8s-app=calico-node --no-headers 2>/dev/null | awk '$4 == "Running" {count++} END {print count+0}')
     if [ "${calico_pods}" -eq 3 ]; then
         ok "Calico node pods Running (3/3)"
     else
@@ -318,7 +345,7 @@ step_health_check() {
 
     # 跨节点 Pod 通信测试
     log "  跨节点 Pod 通信测试..."
-    if kubectl apply -f - <<'YAML' 2>/dev/null
+    if kubectl apply -f - <<YAML 2>/dev/null
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -335,28 +362,52 @@ spec:
       labels:
         app: nettest
     spec:
+      affinity:
+        podAntiAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+          - labelSelector:
+              matchLabels:
+                app: nettest
+            topologyKey: kubernetes.io/hostname
       containers:
-      - name: pause
-        image: registry.k8s.io/pause:3.10.1
+      - name: nettest
+        image: ${BUSYBOX_IMAGE}
+        command: ["sleep", "3600"]
 YAML
     then
-        sleep 10
-        local nettest_ready
-        nettest_ready=$(kubectl get deploy nettest --no-headers 2>/dev/null | awk '{print $2}')
-        if echo "${nettest_ready}" | grep -q '3/3'; then
-            ok "nettest deployment 3/3 replicas ready (pod networking OK)"
+        if kubectl rollout status deploy/nettest --timeout=180s >/dev/null 2>&1; then
+            local nettest_lines node_count src_pod dst_ip
+            nettest_lines=$(kubectl get pods -l app=nettest -o wide --no-headers 2>/dev/null || true)
+            node_count=$(printf '%s\n' "${nettest_lines}" | awk '$3 == "Running" {print $7}' | sort -u | wc -l)
+            if [ "${node_count}" -ne 3 ]; then
+                fail "nettest pods not distributed across 3 nodes"
+                errors=$((errors + 1))
+            else
+                src_pod=$(printf '%s\n' "${nettest_lines}" | awk '$3 == "Running" {print $1; exit}')
+                dst_ip=$(printf '%s\n' "${nettest_lines}" | awk '$3 == "Running" {n++; if (n == 2) {print $6; exit}}')
+                if [ -n "${src_pod}" ] && [ -n "${dst_ip}" ] &&
+                    kubectl exec "${src_pod}" -- ping -c 1 -W 2 "${dst_ip}" >/dev/null 2>&1; then
+                    ok "cross-node pod networking OK (${src_pod} -> ${dst_ip})"
+                else
+                    fail "cross-node pod ping failed (${src_pod:-?} -> ${dst_ip:-?})"
+                    errors=$((errors + 1))
+                fi
+            fi
         else
-            warn "nettest not 3/3 ready (${nettest_ready}), may need more time"
+            fail "nettest deployment did not become 3/3 Ready"
+            kubectl get pods -l app=nettest -o wide 2>/dev/null || true
+            errors=$((errors + 1))
         fi
         kubectl delete deploy nettest --force --grace-period=0 2>/dev/null || true
     else
-        warn "could not create nettest deployment, skipping cross-node test"
+        fail "could not create nettest deployment"
+        errors=$((errors + 1))
     fi
 
     # --- 6. metrics-server ---
     log "[6/8] 检查 metrics-server"
     local metrics_pods
-    metrics_pods=$(kubectl get pod -n kube-system -l k8s-app=metrics-server --no-headers 2>/dev/null | awk '$3 == "Running" {count++} END {print count+0}')
+    metrics_pods=$(kubectl get pod -n kube-system -l k8s-app=metrics-server --no-headers 2>/dev/null | awk '$4 == "Running" {count++} END {print count+0}')
     if [ "${metrics_pods}" -ge 1 ]; then
         ok "metrics-server pod Running"
     else
@@ -382,7 +433,7 @@ YAML
     # --- 7. local-path provisioner ---
     log "[7/8] 检查 local-path-provisioner + PVC"
     local localpath_pods
-    localpath_pods=$(kubectl get pod -n local-path-storage --no-headers 2>/dev/null | awk '$3 == "Running" {count++} END {print count+0}')
+    localpath_pods=$(kubectl get pod -n local-path-storage --no-headers 2>/dev/null | awk '$4 == "Running" {count++} END {print count+0}')
     if [ "${localpath_pods}" -ge 1 ]; then
         ok "local-path-provisioner Running"
     else
@@ -465,9 +516,14 @@ YAML
         'systemctl is-active --quiet containerd-k8s &&
          systemctl cat containerd-k8s | grep -Fq -- "--config=/etc/containerd-k8s/config.toml" &&
          grep -Fq "/etc/containerd-k8s/certs.d" /etc/containerd-k8s/config.toml &&
+         grep -Fq "/etc/containerd-k8s/conf.d" /etc/containerd-k8s/config.toml &&
+         ! grep -Fq "/etc/containerd/conf.d" /etc/containerd-k8s/config.toml &&
+         grep -Fq "/usr/local/k8s-deploy/libexec/cni" /etc/containerd-k8s/config.toml &&
+         grep -Fq "/etc/containerd-k8s/cni/net.d" /etc/containerd-k8s/config.toml &&
+         test -x /usr/local/k8s-deploy/bin/containerd &&
          ls /var/lib/containerd-k8s/ 2>/dev/null | head -1 | grep -q . && echo OK || echo FAIL' 2>/dev/null)
     if [ "${k8s_ctrd_ok}" == "OK" ]; then
-        ok "k8s containerd (containerd-k8s.service + /etc/containerd-k8s + /var/lib/containerd-k8s) 隔离正常"
+        ok "k8s containerd 服务、配置、运行时与 CNI 目录隔离正常"
     else
         fail "k8s containerd isolation broken"
         errors=$((errors + 1))
@@ -491,12 +547,44 @@ YAML
 step_test_addnode() {
     log "=== addnode 验证 ==="
 
-    # Vagrantfile 只定义了 3 节点; addnode 需要额外 VM
-    # 完整自动化需扩展 Vagrantfile 增加 node4 定义, 当前仅提示
-    warn "addnode 验证需要手动准备 node4 VM (192.168.121.14)"
-    warn "请确保 node4 已启动、root 可免密 SSH、且已安装系统依赖(nftables/socat/...)"
-    warn "自动 addnode 测试跳过; 可手动执行后验证:"
-    warn "  ssh ${SSH_OPTS} ${SSH_USER}@${NODE1_IP} 'cd /root/k8s-deploy && ./deploy.sh addnode'"
+    log "在 node1 执行 ./deploy.sh addnode (node4/node5)"
+    if ! ssh ${SSH_OPTS} ${SSH_USER}@${NODE1_IP} \
+        "cd /root/k8s-deploy && timeout ${DEPLOY_TIMEOUT} ./deploy.sh addnode" 2>&1 |
+        tee /tmp/vagrant-validate-addnode.log; then
+        fail "deploy.sh addnode failed, see /tmp/vagrant-validate-addnode.log"
+        return 1
+    fi
+
+    local node_lines ready
+    node_lines=$(ssh ${SSH_OPTS} ${SSH_USER}@${NODE1_IP} \
+        'cd /root/k8s-deploy && KUBECONFIG=/root/k8s-deploy/admin.kubeconfig /usr/local/bin/kubectl get node --no-headers' 2>/dev/null)
+    ready=$(printf '%s\n' "${node_lines}" | awk '$2 ~ /^Ready/ {count++} END {print count+0}')
+    if [ "${ready}" -ne "${#ALL_VAGRANT_IPS[@]}" ]; then
+        fail "expected ${#ALL_VAGRANT_IPS[@]} Ready nodes after addnode, got ${ready}"
+        printf '%s\n' "${node_lines}"
+        return 1
+    fi
+
+    local hostname
+    for hostname in "${ADDNODE_HOSTNAMES[@]}"; do
+        if ! printf '%s\n' "${node_lines}" | awk -v n="${hostname}" '$1 == n && $2 ~ /^Ready/ {found=1} END {exit !found}'; then
+            fail "${hostname} not Ready after addnode"
+            return 1
+        fi
+    done
+
+    for ip in "${ADDNODE_IPS[@]}"; do
+        if ! ssh ${SSH_OPTS} ${SSH_USER}@${ip} \
+            'systemctl is-active --quiet containerd-k8s &&
+             systemctl is-active --quiet docker &&
+             docker ps --filter name=k8s-coexist-test --format "{{.Status}}" 2>/dev/null | grep -q Up &&
+             test -x /usr/local/k8s-deploy/bin/containerd && echo OK' 2>/dev/null | grep -q OK; then
+            fail "${ip} isolated runtime or Docker coexistence is broken"
+            return 1
+        fi
+    done
+
+    ok "addnode 完成: node4/node5 Ready，独立 containerd 与 Docker 共存正常"
     return 0
 }
 
@@ -504,49 +592,72 @@ step_test_addnode() {
 
 step_test_uninstall() {
     log "=== uninstall 验证 ==="
+    local failures=0 uninstall_arg="" residual
+    if [ ${TEST_ADDNODE} -eq 1 ]; then
+        uninstall_arg=" all"
+    fi
 
-    log "在 node1 执行 ./uninstall.sh all"
-    if ! ssh ${SSH_OPTS} ${SSH_USER}@${NODE1_IP} 'cd /root/k8s-deploy && ./uninstall.sh all' 2>&1 | tee /tmp/vagrant-validate-uninstall.log; then
-        warn "uninstall.sh 返回非零, 检查日志"
+    log "在 node1 执行 ./uninstall.sh${uninstall_arg}"
+    if ! ssh ${SSH_OPTS} ${SSH_USER}@${NODE1_IP} \
+        "cd /root/k8s-deploy && ./uninstall.sh${uninstall_arg}" 2>&1 |
+        tee /tmp/vagrant-validate-uninstall.log; then
+        fail "uninstall.sh 返回非零, 检查 /tmp/vagrant-validate-uninstall.log"
+        failures=$((failures + 1))
     fi
 
     log "验证卸载后残留"
-    local leftover=0
-    for ip in "${ALL_NODE_IPS[@]}"; do
-        # 检查 kubelet/etcd 进程是否已停止
-        if ssh ${SSH_OPTS} ${SSH_USER}@${ip} 'pgrep -f "kubelet|etcd|kube-apiserver" 2>/dev/null' 2>/dev/null | grep -q .; then
-            warn "${ip} 仍有 k8s 进程残留"
-            leftover=1
-        fi
-        # 检查关键目录是否已删除
-        if ssh ${SSH_OPTS} ${SSH_USER}@${ip} 'ls /etc/kubernetes /var/lib/etcd /var/lib/kubelet 2>/dev/null' 2>/dev/null | grep -q .; then
-            warn "${ip} 仍有 k8s 目录残留"
-            leftover=1
+    for ip in "${ALL_VAGRANT_IPS[@]}"; do
+        if ! residual=$(ssh ${SSH_OPTS} ${SSH_USER}@${ip} 'bash -s' 2>/dev/null <<'REMOTE'
+found=0
+if pgrep -f '^(/usr/local/bin/(kubelet|kube-apiserver|kube-controller-manager|kube-scheduler|kube-proxy|etcd)|/usr/local/k8s-deploy/bin/containerd)' >/dev/null 2>&1; then
+    echo "PROCESS"
+    found=1
+fi
+for p in /etc/kubernetes /var/lib/etcd /var/lib/kubelet /usr/local/k8s-deploy \
+    /etc/containerd-k8s /var/lib/containerd-k8s /run/containerd-k8s \
+    /var/lib/registry /var/lib/k8s-deploy /etc/sysctl.d/k8s.conf \
+    /etc/security/limits.d/kubernetes.conf /etc/systemd/system.conf.d/kubernetes.conf \
+    /etc/modules-load.d/kubernetes.conf; do
+    [ ! -e "${p}" ] || { echo "PATH:${p}"; found=1; }
+done
+for u in kubelet kube-proxy containerd-k8s kube-apiserver kube-controller-manager kube-scheduler etcd; do
+    f="/etc/systemd/system/${u}.service"
+    [ ! -e "${f}" ] || { echo "UNIT:${f}"; found=1; }
+done
+exit "${found}"
+REMOTE
+        ); then
+            if [ -n "${residual}" ]; then
+                fail "${ip} 卸载后仍有残留:"
+                printf '%s\n' "${residual}"
+            else
+                fail "${ip} 残留检查 SSH 执行失败"
+            fi
+            failures=$((failures + 1))
         fi
     done
 
-    if [ ${leftover} -eq 0 ]; then
+    if [ ${failures} -eq 0 ]; then
         ok "uninstall 清理干净"
-    else
-        fail "uninstall 有残留, 需人工检查"
     fi
 
     # 重新部署, 确认集群可恢复
     log "重新执行 deploy.sh install"
     if ssh ${SSH_OPTS} ${SSH_USER}@${NODE1_IP} "cd /root/k8s-deploy && timeout ${DEPLOY_TIMEOUT} ./deploy.sh install" 2>&1 | tee /tmp/vagrant-validate-reinstall.log; then
         ok "重新部署成功, 集群恢复"
-        # 简单验证节点就绪
         sleep 15
-        local ready
-        ready=$(ssh ${SSH_OPTS} ${SSH_USER}@${NODE1_IP} 'cd /root/k8s-deploy && KUBECONFIG=/root/k8s-deploy/admin.kubeconfig /usr/local/bin/kubectl get node --no-headers 2>/dev/null' | awk '$2 ~ /^Ready/ {count++} END {print count+0}')
-        if [ "${ready}" -eq 3 ]; then
-            ok "重部署后 3 节点 Ready"
-        else
-            warn "重部署后节点未全部 Ready (${ready}/3), 可能需要更多时间"
+        local health_rc=0
+        step_health_check || health_rc=$?
+        if [ ${health_rc} -ne 0 ]; then
+            fail "重新部署后健康检查失败"
+            failures=$((failures + 1))
         fi
     else
         fail "重新部署失败"
+        failures=$((failures + 1))
     fi
+
+    return ${failures}
 }
 
 # ==================== 清理 ====================
@@ -598,9 +709,9 @@ trap step_cleanup EXIT
 
 main() {
     echo
-    log "==================== Vagrant 三节点部署验证 ===================="
+    log "==================== Vagrant 集群部署验证 ===================="
     log "仓库: ${REPO_DIR}"
-    log "节点: ${ALL_NODE_IPS[*]}"
+    log "节点: ${ALL_VAGRANT_IPS[*]}"
     log "选项: skip-build=${SKIP_BUILD} no-destroy=${NO_DESTROY} addnode=${TEST_ADDNODE} uninstall=${TEST_UNINSTALL} debug=${DEBUG_FLAG}"
     echo
 
@@ -614,11 +725,11 @@ main() {
     step_health_check || HEALTH_RC=$?
 
     if [ ${TEST_ADDNODE} -eq 1 ]; then
-        step_test_addnode
+        step_test_addnode || HEALTH_RC=$((HEALTH_RC + 1))
     fi
 
     if [ ${TEST_UNINSTALL} -eq 1 ]; then
-        step_test_uninstall
+        step_test_uninstall || HEALTH_RC=$((HEALTH_RC + 1))
     fi
 
     echo

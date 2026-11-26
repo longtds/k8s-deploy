@@ -1,5 +1,14 @@
 # shellcheck shell=bash
 
+# remote_exec_soft 失败时只记录, 由 uninstall.sh 汇总为最终退出码
+function uninstall_soft() {
+    if remote_exec_soft "$@"; then
+        return 0
+    fi
+    uninstall_rc=1
+    return 1
+}
+
 function delete_resource() {
     deployments=$(kubectl get deploy --all-namespaces -o jsonpath='{range .items[*]}{.metadata.namespace}/{.metadata.name}{"\n"}{end}')
     statefulsets=$(kubectl get sts --all-namespaces -o jsonpath='{range .items[*]}{.metadata.namespace}/{.metadata.name}{"\n"}{end}')
@@ -65,32 +74,31 @@ function delete_resource() {
 }
 
 function delete_service() {
-    args=($@)
+    args=("$@")
     num=$#
 
-    if remote_exec_soft ${master_node[0]} "if CONTAINERD_ADDRESS=${containerd_socket} ${bin_path}/nerdctl ps | grep registry; then CONTAINERD_ADDRESS=${containerd_socket} ${bin_path}/nerdctl rm -f registry; fi"; then
+    if uninstall_soft ${master_node[0]} "if CONTAINERD_ADDRESS=${containerd_socket} ${runtime_bin_path}/nerdctl ps | grep registry; then CONTAINERD_ADDRESS=${containerd_socket} ${runtime_bin_path}/nerdctl rm -f registry; fi"; then
         success "removed registry on ${master_node[0]}"
     fi
 
     command1="rm ${systemd_path}/{kubelet.service,kube-proxy.service} -rf
 rm /etc/systemd/system/${containerd_service}.service -rf
-rm /usr/local/lib/systemd/system/{containerd.service,buildkit.service,stargz-snapshotter.service} -rf
 systemctl daemon-reload"
 
     for ((i = 0; i < num; i++)); do
-        if remote_exec_soft ${args[${i}]} "if CONTAINERD_ADDRESS=${containerd_socket} ${bin_path}/nerdctl ps | grep apiproxy; then CONTAINERD_ADDRESS=${containerd_socket} ${bin_path}/nerdctl rm -f apiproxy; fi"; then
+        if uninstall_soft ${args[${i}]} "if CONTAINERD_ADDRESS=${containerd_socket} ${runtime_bin_path}/nerdctl ps | grep apiproxy; then CONTAINERD_ADDRESS=${containerd_socket} ${runtime_bin_path}/nerdctl rm -f apiproxy; fi"; then
             success "removed apiproxy on ${args[${i}]}"
         fi
 
-        if remote_exec_soft ${args[${i}]} "systemctl stop kubelet"; then
+        if uninstall_soft ${args[${i}]} "if systemctl cat kubelet.service >/dev/null 2>&1; then systemctl stop kubelet; fi"; then
             success "stoped kubelet on ${args[${i}]}"
         fi
 
-        if remote_exec_soft ${args[${i}]} "systemctl stop ${containerd_service}"; then
+        if uninstall_soft ${args[${i}]} "if systemctl cat ${containerd_service}.service >/dev/null 2>&1; then systemctl stop ${containerd_service}; fi"; then
             success "stoped containerd on ${args[${i}]}"
         fi
 
-        if remote_exec_soft ${args[${i}]} "${command1}"; then
+        if uninstall_soft ${args[${i}]} "${command1}"; then
             success "delete services on ${args[${i}]}"
         fi
     done
@@ -99,65 +107,64 @@ systemctl daemon-reload"
 systemctl daemon-reload"
 
     for i in "${master_node[@]}"; do
-        if remote_exec_soft ${i} "systemctl stop kube-scheduler"; then
+        if uninstall_soft ${i} "if systemctl cat kube-scheduler.service >/dev/null 2>&1; then systemctl stop kube-scheduler; fi"; then
             success "stoped kube-scheduler on ${i}"
         fi
 
-        if remote_exec_soft ${i} "systemctl stop kube-controller-manager"; then
+        if uninstall_soft ${i} "if systemctl cat kube-controller-manager.service >/dev/null 2>&1; then systemctl stop kube-controller-manager; fi"; then
             success "stoped kube-controller-manager on ${i}"
         fi
 
-        if remote_exec_soft ${i} "systemctl stop kube-apiserver"; then
+        if uninstall_soft ${i} "if systemctl cat kube-apiserver.service >/dev/null 2>&1; then systemctl stop kube-apiserver; fi"; then
             success "stoped kube-apiserver on ${i}"
         fi
 
-        if remote_exec_soft ${i} "systemctl stop etcd"; then
+        if uninstall_soft ${i} "if systemctl cat etcd.service >/dev/null 2>&1; then systemctl stop etcd; fi"; then
             success "stoped etcd on ${i}"
         fi
 
-        if remote_exec_soft ${i} "rm ~/.kube -rf"; then
+        if uninstall_soft ${i} "rm ~/.kube -rf"; then
             success "deleted kubeconfig on ${i}"
         fi
 
-        if remote_exec_soft ${i} "${command2}"; then
+        if uninstall_soft ${i} "${command2}"; then
             success "delete services on ${i}"
         fi
     done
 }
 
 function delete_config() {
-    args=($@)
+    args=("$@")
     num=$#
 
     command="rm ${conf_path} -rf
 rm ${containerd_config_dir} -rf
-rm /etc/cni -rf
-rm /etc/crictl.yaml -f
-rm /etc/sysctl.d/kubernetes.conf -rf
+rm /etc/sysctl.d/k8s.conf /etc/sysctl.d/kubernetes.conf -f
+rm /etc/security/limits.d/kubernetes.conf -f
+rm /etc/systemd/system.conf.d/kubernetes.conf -f
 rm /etc/modules-load.d/kubernetes.conf -rf"
     for ((i = 0; i < num; i++)); do
-        if remote_exec_soft ${args[${i}]} "${command}"; then
+        if uninstall_soft ${args[${i}]} "${command}"; then
             success "deleted configs on ${args[${i}]}"
         fi
     done
 }
 
 function delete_bin() {
-    args=($@)
+    args=("$@")
     num=$#
 
-    command="rm /usr/local/bin/{build*,bypass*,containerd*,ctd*,ctr*,fuse*,gomod*,nerdctl*,rootless*,runc,slirp4*,stargz*,tini} -rf
-rm /opt/{cni,containerd} -rf
+    command="rm ${runtime_path} -rf
 rm ${bin_path}/{kube-apiserver,kube-controller-manager,kube-scheduler,kubelet,kube-proxy,kubectl,k9s,cfssl,cfssljson,etcd,etcdctl} -rf"
     for ((i = 0; i < num; i++)); do
-        if remote_exec_soft ${args[${i}]} "${command}"; then
+        if uninstall_soft ${args[${i}]} "${command}"; then
             success "deleted bin files on ${args[${i}]}"
         fi
     done
 }
 
 function kill_process() {
-    args=($@)
+    args=("$@")
     num=$#
 
     # 精确匹配本工具部署的二进制全路径, 避免 `ps | grep kube` 误杀同名无关进程或 grep 自身
@@ -167,60 +174,58 @@ ${bin_path}/kube-apiserver ${bin_path}/kube-controller-manager ${bin_path}/kube-
 ${bin_path}/kubelet ${bin_path}/kube-proxy ${bin_path}/etcd ${bin_path}/etcdctl ${bin_path}/cfssl; do
     pkill -9 -f \"^\${p}\" 2>/dev/null || true
 done
-for p in /usr/local/bin/containerd /usr/local/bin/containerd-shim /usr/local/bin/nerdctl; do
-    pkill -9 -f \"^\${p}\" 2>/dev/null || true
-done
+pkill -9 -f \"^${runtime_path}/\" 2>/dev/null || true
 true"
     for ((i = 0; i < num; i++)); do
-        if remote_exec_soft ${args[${i}]} "${command}"; then
+        if uninstall_soft ${args[${i}]} "${command}"; then
             success "killed containerd and kube process on ${args[${i}]}"
         fi
     done
 }
 
 function umount_path() {
-    args=($@)
+    args=("$@")
     num=$#
 
-    command="for mount in \$(df | grep kubelet | awk '{print \$6}');do umount \$mount;done
-for mount in \$(df | grep -E 'containerd|${containerd_root}' | awk '{print \$6}');do umount \$mount;done"
+    command="for mount in \$(df | grep -F '/var/lib/kubelet' | awk '{print \$6}');do umount \$mount;done
+for mount in \$(df | grep -F '${containerd_root}' | awk '{print \$6}');do umount \$mount;done"
     for ((i = 0; i < num; i++)); do
-        if remote_exec_soft ${args[${i}]} "${command}"; then
+        if uninstall_soft ${args[${i}]} "${command}"; then
             success "umounted paths on ${args[${i}]}"
         fi
     done
 }
 
 function delete_data() {
-    args=($@)
+    args=("$@")
     num=$#
 
     for ((i = 0; i < num; i++)); do
-        if remote_exec_soft ${args[${i}]} "rm ${conf_path} -rf"; then
+        if uninstall_soft ${args[${i}]} "rm ${conf_path} -rf"; then
             success "deleted cfg_path on ${args[${i}]}"
         fi
 
-        if remote_exec_soft ${args[${i}]} "rm ${etcd_data_path} -rf"; then
+        if uninstall_soft ${args[${i}]} "rm ${etcd_data_path} -rf"; then
             success "deleted etcd_data_path on ${args[${i}]}"
         fi
 
-        if remote_exec_soft ${args[${i}]} "rm ${registry_data_path} -rf"; then
+        if uninstall_soft ${args[${i}]} "rm ${registry_data_path} -rf"; then
             success "deleted registry_path on ${args[${i}]}"
         fi
 
-        if remote_exec_soft ${args[${i}]} "rm /var/lib/cni -rf"; then
-            success "deleted cni data on ${args[${i}]}"
-        fi
-
-        if remote_exec_soft ${args[${i}]} "rm ${containerd_root} -rf"; then
+        if uninstall_soft ${args[${i}]} "rm ${containerd_root} -rf"; then
             success "deleted containerd data on ${args[${i}]}"
         fi
 
-        if remote_exec_soft ${args[${i}]} "rm /var/lib/nerdctl -rf"; then
-            success "deleted nerdctl data on ${args[${i}]}"
+        if uninstall_soft ${args[${i}]} "rm ${containerd_state} -rf"; then
+            success "deleted containerd state on ${args[${i}]}"
         fi
 
-        if remote_exec_soft ${args[${i}]} "rm /var/lib/kubelet -rf"; then
+        if uninstall_soft ${args[${i}]} "rm $(dirname "${registry_stamp_path}") -rf"; then
+            success "deleted registry stamp on ${args[${i}]}"
+        fi
+
+        if uninstall_soft ${args[${i}]} "rm /var/lib/kubelet -rf"; then
             success "deleted kubelet data on ${args[${i}]}"
         fi
     done
@@ -242,5 +247,7 @@ function delete_local() {
     if [ -d ${run_path}/.plugin-stamps ]; then
         rm ${run_path}/.plugin-stamps -rf && success "deleted plugin stamps on localhost"
     fi
+
+    rm -f "${run_path}/.uninstall-incomplete"
 }
 

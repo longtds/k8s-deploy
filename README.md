@@ -39,8 +39,11 @@
 * 配置部署节点root免密登录所有节点
 * 执行 ./deploy.sh install
 * 与已有 Docker/containerd 共存时，K8s 使用独立的 `containerd-k8s.service`、
-  `/etc/containerd-k8s/config.toml` 和 `/etc/containerd-k8s/certs.d/`，
-  不会改写系统默认的 `/etc/containerd/config.toml`
+  `/usr/local/k8s-deploy/`、`/etc/containerd-k8s/config.toml` 和
+  `/etc/containerd-k8s/certs.d/`；containerd/nerdctl、CNI 插件与配置均在该前缀内，
+  不会改写系统默认的 `/etc/containerd/config.toml`，也不会覆盖 `/usr/local/bin`
+  中的 containerd/nerdctl 或 `/opt/cni` 中的 CNI 插件；K8s containerd 只导入
+  `/etc/containerd-k8s/conf.d/*.toml`
 
 ## bootstrap token
 * config.ini中kube_token留空时，首次install自动生成随机token并保存到pki/kube_token
@@ -49,7 +52,9 @@
 
 ## 节点增加
 * 修改config.ini文件中addnode_ip和addnode_hostname
+* addnode列表必须非空、IP/主机名唯一且不得与初始节点重复
 * 执行 ./deploy.sh addnode
+* deploy.sh会等待所有新增节点进入Ready状态后才结束
 
 ## 可选插件
 插件构建为target/下的独立离线包，按需安装到已部署完成的集群(当前内置 prometheus 监控栈、loki 日志栈、istio 服务网格、higress 云原生网关、cert-manager 证书管理、metallb 负载均衡、minio 对象存储、velero 备份恢复)
@@ -88,6 +93,9 @@
 ## 卸载集群
 * 执行 ./uninstall.sh       卸载初始节点(删除本机pki/、admin.kubeconfig、hosts)
 * 执行 ./uninstall.sh all   同时卸载 addnode 节点
+* 默认任一节点不可达时中止卸载；确需跳过不可达节点时使用 `./uninstall.sh --force`
+  或 `./uninstall.sh all --force`，此时保留本机 PKI、kubeconfig 与插件状态
+* 远端清理失败时返回非零并保留本机 PKI、kubeconfig 与插件状态，可检查 `logs/` 后重试
 
 ## 离线包构建
 * docker环境

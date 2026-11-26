@@ -1,11 +1,15 @@
 # shellcheck shell=bash
 # shellcheck disable=SC2068
 
-# 部署前配置校验: IP/主机名配对、网络配置完整性, 避免错误配置在流程中段才暴露
+# 部署前配置校验: IP/主机名配对、唯一性、网络配置完整性
 function validate_config() {
+    local mode=${1:-install}
     [ ${#node_ip[@]} -gt 0 ] || error "node_ip is empty"
     [ ${#node_ip[@]} -eq ${#node_hostname[@]} ] || error "node_ip and node_hostname count mismatch"
     [ ${#addnode_ip[@]} -eq ${#addnode_hostname[@]} ] || error "addnode_ip and addnode_hostname count mismatch"
+    if [ "${mode}" == "addnode" ]; then
+        [ ${#addnode_ip[@]} -gt 0 ] || error "addnode_ip is empty"
+    fi
 
     case "${kubeproxy_mode}" in
     iptables | nftables | ipvs) ;;
@@ -18,7 +22,27 @@ function validate_config() {
     done
 
     [ "${service_cidr}" != "${cluster_cidr}" ] || error "service_cidr and cluster_cidr must not be the same"
-    [[ "${cluster_dns}" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]] || error "cluster_dns must be a valid IPv4 address"
+    local ipv4_re='^((25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])\.){3}(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])$'
+    [[ "${cluster_dns}" =~ ${ipv4_re} ]] || error "cluster_dns must be a valid IPv4 address"
+
+    local -a all_ip=("${node_ip[@]}" "${addnode_ip[@]}")
+    local -a all_hostname=("${node_hostname[@]}" "${addnode_hostname[@]}")
+    local -A seen_ip=() seen_hostname=()
+
+    for v in "${all_ip[@]}"; do
+        [ -n "${v}" ] || error "node/addnode IP must not be empty"
+        [[ "${v}" =~ ${ipv4_re} ]] || error "invalid node/addnode IP: ${v}"
+        [ -z "${seen_ip[${v}]:-}" ] || error "duplicate node/addnode IP: ${v}"
+        seen_ip[${v}]=1
+    done
+
+    for v in "${all_hostname[@]}"; do
+        [ -n "${v}" ] || error "node/addnode hostname must not be empty"
+        [[ "${v}" =~ ^[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?$ ]] ||
+            error "invalid node/addnode hostname: ${v}"
+        [ -z "${seen_hostname[${v}]:-}" ] || error "duplicate node/addnode hostname: ${v}"
+        seen_hostname[${v}]=1
+    done
 }
 
 function check_pkg() {
@@ -136,12 +160,11 @@ if systemctl is-active --quiet docker.service 2>/dev/null; then echo DOCKER_ACTI
     done
 
     if [ ${any_found} -ne 0 ]; then
-        note "k8s containerd uses isolated paths (${containerd_root}, ${containerd_state})"
+        note "k8s runtime uses isolated paths (${runtime_path}, ${containerd_root}, ${containerd_state})"
         note "to coexist with Docker, but please be aware:"
         note "  1. k8s config is written to ${containerd_config_path}"
         note "  2. /etc/containerd/config.toml and Docker's service are not modified"
-        note "  3. if the distro Docker runtime is affected by binary paths, run:"
-        note "     systemctl restart containerd.service docker.service"
+        note "  3. containerd/nerdctl binaries and CNI dirs stay under ${runtime_path} / ${containerd_config_dir}"
         note "  4. Docker's containers/ images/ volumes are NOT affected by k8s uninstall"
     else
         success "no existing docker/containerd detected"

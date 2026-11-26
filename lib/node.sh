@@ -1,7 +1,7 @@
 # shellcheck shell=bash
 
 function config_containerd() {
-    args=($@)
+    args=("$@")
     num=$#
 
     # 每次部署使用独立临时目录, 避免并发部署冲突或分发到上次运行的残留文件
@@ -9,7 +9,7 @@ function config_containerd() {
     tmp_dir=$(mktemp -d /tmp/k8s-containerd.XXXXXX)
 
     local remote_config="/tmp/containerd-default.$$.toml"
-    command1="/usr/local/bin/containerd config default > ${remote_config}"
+    command1="${runtime_bin_path}/containerd config default > ${remote_config}"
     # 生成或拉取失败都会立即中止(remote_* 内部 error 退出), 不会带着陈旧文件继续分发
     remote_exec ${args[0]} "${command1}"
     remote_pull "${args[0]}" "${remote_config}" "${tmp_dir}/config.toml"
@@ -18,26 +18,47 @@ function config_containerd() {
     # containerd config.toml 默认用单引号; socket 路径是硬编码的, 必须显式替换
     sed -i -e "s#^root = ['\"].*['\"]#root = '${containerd_root}'#" \
         -e "s#^state = ['\"].*['\"]#state = '${containerd_state}'#" \
+        -e "s#^imports = .*#imports = ['${containerd_config_dir}/conf.d/*.toml']#" \
         -e "s|/run/containerd/containerd.sock|${containerd_socket}|g" \
         -e "s|/run/containerd/containerd.sock.ttrpc|${containerd_state}/containerd.sock.ttrpc|g" \
         -e "/\\[plugins\\..*\\.registry\\]/,/^$/ s#^[[:space:]]*config_path[[:space:]]*=.*#config_path = '${containerd_certs_path}'#" \
+        -e "/\\[plugins\\..*\\.cni\\]/,/^$/ s#^[[:space:]]*bin_dir[[:space:]]*=.*#      bin_dir = '${cni_bin_path}'#" \
+        -e "/\\[plugins\\..*\\.cni\\]/,/^$/ s#^[[:space:]]*bin_dirs[[:space:]]*=.*#      bin_dirs = ['${cni_bin_path}']#" \
+        -e "/\\[plugins\\..*\\.cni\\]/,/^$/ s#^[[:space:]]*conf_dir[[:space:]]*=.*#      conf_dir = '${cni_conf_path}'#" \
+        -e "s#SystemdCgroup = false#SystemdCgroup = true#g" \
+        -e "s#bin_dir = '/opt/containerd/image-verifier/bin'#bin_dir = '${runtime_path}/libexec/image-verifier'#" \
+        -e "s#path = '/opt/containerd'#path = '${runtime_path}/opt'#" \
         -e "s#registry.k8s.io/pause:[0-9.]*#${registry}/k8s/pause:${pause_version}#g" \
         -e "s#level = ''#level = 'error'#g" \
         -e "s#device_ownership_from_security_context = false#device_ownership_from_security_context = true#g" \
         "${tmp_dir}/config.toml"
     grep -Fq "config_path = '${containerd_certs_path}'" "${tmp_dir}/config.toml" ||
         error "containerd config_path rewrite failed"
+    grep -Fq "imports = ['${containerd_config_dir}/conf.d/*.toml']" "${tmp_dir}/config.toml" ||
+        error "containerd imports rewrite failed"
+    ! grep -Fq "/etc/containerd/conf.d" "${tmp_dir}/config.toml" ||
+        error "containerd default imports leaked into isolated config"
+    grep -Fq "bin_dirs = ['${cni_bin_path}']" "${tmp_dir}/config.toml" ||
+        error "containerd CNI bin_dirs rewrite failed"
+    grep -Fq "conf_dir = '${cni_conf_path}'" "${tmp_dir}/config.toml" ||
+        error "containerd CNI conf_dir rewrite failed"
+    grep -Fq "SystemdCgroup = true" "${tmp_dir}/config.toml" ||
+        error "containerd systemd cgroup rewrite failed"
+    grep -Fq "path = '${runtime_path}/opt'" "${tmp_dir}/config.toml" ||
+        error "containerd opt path rewrite failed"
+    grep -Fq "bin_dir = '${runtime_path}/libexec/image-verifier'" "${tmp_dir}/config.toml" ||
+        error "containerd image-verifier path rewrite failed"
     printf 'server = "https://%s"\n\n[host."https://%s"]\n  capabilities = ["pull", "resolve", "push"]\n  ca = "%s/ca.pem"\n' \
         "${registry}" "${registry}" "${cert_path}" >"${tmp_dir}/hosts.toml"
 
     # 基于 nerdctl-full 自带的 containerd.service 创建独立 unit, 避免与 Docker 的 containerd.service 冲突
     # 操作目标放在 /etc/systemd/system/, systemd 会优先于此路径
     command2="mkdir -p /etc/systemd/system
-cp /usr/local/lib/systemd/system/containerd.service /etc/systemd/system/${containerd_service}.service 2>/dev/null \\
-  || cp /usr/lib/systemd/system/containerd.service /etc/systemd/system/${containerd_service}.service
+cp ${runtime_path}/lib/systemd/system/containerd.service /etc/systemd/system/${containerd_service}.service
 # 显式加载 K8s 专用配置, 不读取 /etc/containerd/config.toml
-sed -i 's#^ExecStart=.*/containerd.*#ExecStart=/usr/local/bin/containerd --config=${containerd_config_path}#' /etc/systemd/system/${containerd_service}.service
-grep -Fq -- '--config=${containerd_config_path}' /etc/systemd/system/${containerd_service}.service || {
+sed -i 's#^ExecStart=.*/containerd.*#ExecStart=${runtime_bin_path}/containerd --config=${containerd_config_path}#' /etc/systemd/system/${containerd_service}.service
+sed -i '/^\[Service\]$/aEnvironment=PATH=${runtime_bin_path}:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin' /etc/systemd/system/${containerd_service}.service
+grep -Fq -- 'ExecStart=${runtime_bin_path}/containerd --config=${containerd_config_path}' /etc/systemd/system/${containerd_service}.service || {
   echo 'containerd-k8s.service does not use ${containerd_config_path}' >&2
   exit 1
 }
@@ -50,20 +71,14 @@ systemctl daemon-reload
 systemctl enable ${containerd_service}
 systemctl restart ${containerd_service}"
 
-    command3="mkdir -p /opt/cni/bin && cp -r /usr/local/libexec/cni/* /opt/cni/bin/"
-
     for ((i = 0; i < num; i++)); do
         if
-            remote_exec ${args[${i}]} "mkdir -p ${containerd_config_dir} ${containerd_certs_path}/${registry}" &&
+            remote_exec "${args[${i}]}" "mkdir -p ${containerd_config_dir} ${containerd_config_dir}/conf.d ${containerd_certs_path}/${registry} ${cni_bin_path} ${cni_conf_path} ${cni_data_path} ${runtime_path}/opt ${runtime_path}/libexec/image-verifier" &&
                 remote_cp "${tmp_dir}/config.toml" ${args[${i}]}:${containerd_config_path} &&
                 remote_cp "${tmp_dir}/hosts.toml" ${args[${i}]}:${containerd_certs_path}/${registry}/hosts.toml
         then
-            if remote_exec ${args[${i}]} "${command2}"; then
+            if remote_exec "${args[${i}]}" "${command2}"; then
                 success "${args[${i}]} containerd service started"
-            fi
-
-            if remote_exec ${args[${i}]} "${command3}"; then
-                success "${args[${i}]} cni bin copied"
             fi
         fi
     done
@@ -72,12 +87,12 @@ systemctl restart ${containerd_service}"
 }
 
 function config_apiproxy() {
-    args=($@)
+    args=("$@")
     num=$#
 
     if [ ${#master_node[@]} -eq 3 ]; then
-        command="if ! CONTAINERD_ADDRESS=${containerd_socket} /usr/local/bin/nerdctl ps |grep apiproxy; then
-    CONTAINERD_ADDRESS=${containerd_socket} /usr/local/bin/nerdctl load -i /tmp/${haproxy_file}
+        command="if ! CONTAINERD_ADDRESS=${containerd_socket} ${runtime_bin_path}/nerdctl ps |grep apiproxy; then
+    CONTAINERD_ADDRESS=${containerd_socket} ${runtime_bin_path}/nerdctl load -i /tmp/${haproxy_file}
     cat > ${conf_path}/haproxy.cfg <<EOF
 global
     maxconn 2000
@@ -116,7 +131,7 @@ backend k8s-master
     server  ${node_hostname[1]}  ${node_ip[1]}:6443 check
     server  ${node_hostname[2]}  ${node_ip[2]}:6443 check
 EOF
-    CONTAINERD_ADDRESS=${containerd_socket} /usr/local/bin/nerdctl run -d --name apiproxy --net host --restart always \
+    CONTAINERD_ADDRESS=${containerd_socket} ${runtime_bin_path}/nerdctl run -d --name apiproxy --net host --restart always \
     -v ${conf_path}/haproxy.cfg:/usr/local/etc/haproxy/haproxy.cfg haproxy:${haproxy_version}
 fi"
 
@@ -129,7 +144,7 @@ fi"
 }
 
 function config_kubelet() {
-    args=($@)
+    args=("$@")
     num=$#
     ((num /= 2))
 
@@ -364,7 +379,7 @@ systemctl restart kubelet"
 }
 
 function config_kubeproxy() {
-    args=($@)
+    args=("$@")
     num=$#
 
     kube_proxy_kubeconfig=${pki_path}/kube-proxy.kubeconfig
@@ -456,11 +471,29 @@ systemctl restart kube-proxy"
     done
 }
 
+function node_is_ready() {
+    local hostname=$1
+    ${pkg_path}/bin/kubectl --kubeconfig "${run_path}/admin.kubeconfig" \
+        get node "${hostname}" --no-headers 2>/dev/null |
+        awk '$2 ~ /^Ready/ {found=1} END {exit !found}'
+}
+
+function wait_nodes_ready() {
+    local hostname
+    for hostname in "$@"; do
+        wait_until "${hostname} Ready" 150 2 node_is_ready "${hostname}" || {
+            ${pkg_path}/bin/kubectl --kubeconfig "${run_path}/admin.kubeconfig" get node
+            error "${hostname} did not become Ready"
+        }
+    done
+    success "nodes are ready: $*"
+}
+
 # registry 容器启动命令(带运行中守卫), 供安装与插件镜像同步共用
 function registry_container_cmd() {
     cat <<EOF
-if ! CONTAINERD_ADDRESS=${containerd_socket} /usr/local/bin/nerdctl ps | grep registry; then
-  CONTAINERD_ADDRESS=${containerd_socket} /usr/local/bin/nerdctl run -d --net=host --name registry \\
+if ! CONTAINERD_ADDRESS=${containerd_socket} ${runtime_bin_path}/nerdctl ps | grep registry; then
+  CONTAINERD_ADDRESS=${containerd_socket} ${runtime_bin_path}/nerdctl run -d --net=host --name registry \\
   -e REGISTRY_STORAGE_DELETE_ENABLED=true \\
   -e REGISTRY_HTTP_TLS_CERTIFICATE=/certs/server.pem \\
   -e REGISTRY_HTTP_TLS_KEY=/certs/server-key.pem \\
@@ -473,11 +506,11 @@ EOF
 }
 
 function config_registry() {
-    if remote_exec ${node_ip[0]} "CONTAINERD_ADDRESS=${containerd_socket} /usr/local/bin/nerdctl load -i /tmp/${registry_file}"; then
+    if remote_exec "${node_ip[0]}" "CONTAINERD_ADDRESS=${containerd_socket} ${runtime_bin_path}/nerdctl load -i /tmp/${registry_file}"; then
         success "${node_ip[0]} registry image loaded"
     fi
 
-    if remote_exec ${node_ip[0]} "$(registry_container_cmd)"; then
+    if remote_exec "${node_ip[0]}" "$(registry_container_cmd)"; then
         success "${node_ip[0]} registry service started"
     fi
 }

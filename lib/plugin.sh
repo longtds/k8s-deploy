@@ -129,31 +129,41 @@ function plugin_list() {
 
 # 插件镜像数据合并进首节点 registry 存储并重启 registry; 以 tar 哈希做戳记, 幂等跳过
 function plugin_sync_images() {
-    local name=$1 tarball=$2 sum host=${node_ip[0]} remote_tar
+    local name=$1 tarball=$2 sum host=${node_ip[0]} remote_tar remote_stamp
     remote_tar="/tmp/plugin-${name}-registry.tar"
     sum=$(sha256sum "${tarball}" | awk '{print $1}')
+    remote_stamp=$(remote_capture "${host}" \
+        "cat ${registry_data_path}/.plugin-stamps/${name} 2>/dev/null || true" | tail -n 1)
 
-    if [ -f "${plugin_stamp_dir}/${name}" ] && [ "$(cat "${plugin_stamp_dir}/${name}")" == "${sum}" ]; then
+    if [ "${remote_stamp}" == "${sum}" ]; then
         note "plugin ${name} images already in registry, skip sync"
         return 0
     fi
 
     h2 "sync plugin ${name} images to registry"
     remote_cp "${tarball}" "${host}:${remote_tar}"
-    # nerdctl restart 偶发 containerd 残留 task 报错(file exists), 失败时删除容器
-    # 后按标准参数重建
+    # 解包失败必须中止, 不能落入重启分支后仍写入镜像戳记
     remote_exec "${host}" "mkdir -p ${registry_data_path} && \
-tar xf ${remote_tar} -C ${registry_data_path} --strip-components=1 && rm -f ${remote_tar} && \
-CONTAINERD_ADDRESS=${containerd_socket} /usr/local/bin/nerdctl restart registry || { CONTAINERD_ADDRESS=${containerd_socket} /usr/local/bin/nerdctl rm -f registry; $(registry_container_cmd); }"
+tar xf ${remote_tar} -C ${registry_data_path} --strip-components=1 && rm -f ${remote_tar}"
+
+    # nerdctl restart 偶发 containerd 残留 task 报错(file exists), 失败时重建容器
+    if ! remote_exec "${host}" \
+        "CONTAINERD_ADDRESS=${containerd_socket} ${runtime_bin_path}/nerdctl restart registry"; then
+        remote_exec "${host}" \
+            "CONTAINERD_ADDRESS=${containerd_socket} ${runtime_bin_path}/nerdctl rm -f registry"
+        remote_exec "${host}" "$(registry_container_cmd)"
+    fi
 
     # registry 重启后等待容器恢复 Running
     remote_exec "${host}" "CONTAINERD_ADDRESS=${containerd_socket} sh -c 'for i in \$(seq 1 15); do
-  /usr/local/bin/nerdctl ps | grep -w registry | grep -q Up && exit 0
+  ${runtime_bin_path}/nerdctl ps | grep -w registry | grep -q Up && exit 0
   sleep 2
 done
 echo \"registry container not running after restart\" >&2
 exit 1'"
 
+    remote_exec "${host}" "mkdir -p ${registry_data_path}/.plugin-stamps && \
+printf '%s\n' '${sum}' >${registry_data_path}/.plugin-stamps/${name}"
     mkdir -p "${plugin_stamp_dir}"
     printf '%s\n' "${sum}" >"${plugin_stamp_dir}/${name}"
     success "plugin ${name} images synced to registry"
@@ -229,8 +239,9 @@ function plugin_wait_pods() {
         if _plugin_pods_ready "${ns}"; then
             success "all pods ready in ${ns}"
             return 0
+        else
+            rc=$?
         fi
-        rc=$?
         if [ ${rc} -eq 2 ]; then
             _plugin_dump_ns "${ns}"
             _plugin_fail "plugin pods failed to start in ${ns}"

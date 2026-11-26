@@ -13,12 +13,18 @@ CPUS = 4
 MEM_MB = 4096
 DISK_GB = 100
 
-# 3-node cluster: consecutive IPs
+# 基础 3 节点集群; K8S_VAGRANT_ADDNODE=1 时追加 node4/node5 用于 addnode 验证
 NODES = [
   { name: "node1", ip: "192.168.121.11" },
   { name: "node2", ip: "192.168.121.12" },
   { name: "node3", ip: "192.168.121.13" },
 ]
+if ENV["K8S_VAGRANT_ADDNODE"] == "1"
+  NODES += [
+    { name: "node4", ip: "192.168.121.14" },
+    { name: "node5", ip: "192.168.121.15" },
+  ]
+end
 NODE_IPS = NODES.map { |n| n[:ip] }.join(" ")
 
 # 部署机公钥: deploy.sh 以 root + 私钥 SSH 各节点

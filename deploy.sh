@@ -36,6 +36,10 @@ plugin) ;;
     ;;
 esac
 
+if [[ "${command}" == "install" || "${command}" == "addnode" ]]; then
+    validate_config "${command}"
+fi
+
 # kube_token 为空(或仍为历史公开默认值)时, 按优先级取用/生成 token 并持久化到 pki/kube_token,
 # 后续 install/addnode 复用同一 token(apiserver token.csv 与 kubelet bootstrap kubeconfig 必须一致):
 #   config.ini 显式值 > pki/kube_token > 已有 kubelet-bootstrap.kubeconfig 中的 token(兼容旧版本安装的集群) > 随机生成
@@ -78,7 +82,6 @@ fi
 case "${command}" in
 install)
     check_pkg
-    validate_config
     check_existing_docker "${node_ip[@]}"
     sync_deps "${node_ip[@]}"
     install_deps "${node_ip[@]}"
@@ -91,6 +94,7 @@ install)
     config_etcd
     config_apiserver
     config_containerd "${node_ip[@]}"
+    sync_registry_data
     config_apiproxy "${node_ip[@]}"
     config_controller
     config_scheduler
@@ -105,18 +109,18 @@ install)
     ;;
 addnode)
     check_pkg
-    validate_config
     check_existing_docker "${addnode_ip[@]}"
     sync_deps "${addnode_ip[@]}"
     install_deps "${addnode_ip[@]}"
     check_node_pkg "${addnode_ip[@]}"
     config_system "${addnode_ip_hostname[@]}"
-    sync_hosts "${node_ip[@]}"
+    sync_hosts "${node_ip[@]}" "${addnode_ip[@]}"
     sync_certs "${addnode_ip[@]}"
     sync_pkg "${addnode_ip[@]}"
     config_containerd "${addnode_ip[@]}"
     config_apiproxy "${addnode_ip[@]}"
     config_kubelet "${addnode_ip_hostname[@]}"
     config_kubeproxy "${addnode_ip[@]}"
+    wait_nodes_ready "${addnode_hostname[@]}"
     ;;
 esac
