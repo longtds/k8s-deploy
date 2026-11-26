@@ -463,7 +463,7 @@ YAML
     local k8s_ctrd_ok
     k8s_ctrd_ok=$(ssh ${SSH_OPTS} ${SSH_USER}@${NODE1_IP} \
         'systemctl is-active --quiet containerd-k8s &&
-         systemctl cat containerd-k8s | grep -Fq -- "--config /etc/containerd-k8s/config.toml" &&
+         systemctl cat containerd-k8s | grep -Fq -- "--config=/etc/containerd-k8s/config.toml" &&
          grep -Fq "/etc/containerd-k8s/certs.d" /etc/containerd-k8s/config.toml &&
          ls /var/lib/containerd-k8s/ 2>/dev/null | head -1 | grep -q . && echo OK || echo FAIL' 2>/dev/null)
     if [ "${k8s_ctrd_ok}" == "OK" ]; then

@@ -20,11 +20,14 @@ fi
 # 插件清单渲染需替换镜像占位符, 与 deploy.sh 保持一致
 registry=${node_ip[0]}:5000
 
-if [ $1 == "all" ]; then
-    allnode_ip=(${node_ip[@]} ${addnode_ip[@]})
-else
-    allnode_ip=(${node_ip[@]})
-fi
+case "${1:-}" in
+"") allnode_ip=("${node_ip[@]}") ;;
+all) allnode_ip=("${node_ip[@]}" "${addnode_ip[@]}") ;;
+*)
+    echo "Usage: ./uninstall.sh [all]"
+    exit 1
+    ;;
+esac
 
 # 过滤不可达节点(如未部署的 addnode 节点), 避免卸载流程中断
 online_ip=()
@@ -35,7 +38,7 @@ for ip in "${allnode_ip[@]}"; do
         echo "skip unreachable node: ${ip}"
     fi
 done
-allnode_ip=(${online_ip[@]})
+allnode_ip=("${online_ip[@]}")
 
 export KUBECONFIG=${run_path}/admin.kubeconfig
 

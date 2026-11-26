@@ -203,7 +203,7 @@ echo 'Asia/Shanghai' >/etc/timezone"
     done
 
     # ntp
-    if [ ! -z "${ntp_server}" ]; then
+    if [ -n "${ntp_server}" ]; then
         # 所有节点从外部 ntp 服务器同步
         config_chrony "set ntp client" "server ${ntp_server} iburst" "${args[@]:0:num}"
     else
@@ -227,7 +227,7 @@ echo 'Asia/Shanghai' >/etc/timezone"
     fi
 
     # k8s modules
-    command="cat >> /etc/modules-load.d/kubernetes.conf <<EOF
+    command="cat > /etc/modules-load.d/kubernetes.conf <<EOF
 overlay
 bridge
 br_netfilter

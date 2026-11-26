@@ -88,11 +88,27 @@ EOF
 EOF
 
     chmod 755 -R ${pkg_path}/bin
-    # 幂等保护: 证书已存在则跳过生成, 避免重跑 install 时重新签发 CA 导致集群组件证书失配
-    if [ -f ca.pem ] && [ -f etcd-ca.pem ] && [ -f kube-apiserver.pem ] && [ -f etcd.pem ] && [ -f sa.key ]; then
+    # 幂等保护: 必需证书完整时跳过; 已有 CA 但文件不全时禁止自动重签, 避免集群证书失配
+    local -a required_certs=(
+        ca.pem ca-key.pem
+        etcd-ca.pem etcd-ca-key.pem etcd.pem etcd-key.pem
+        kube-apiserver.pem kube-apiserver-key.pem
+        kube-controller-manager.pem kube-controller-manager-key.pem
+        kube-scheduler.pem kube-scheduler-key.pem
+        admin.pem admin-key.pem kube-proxy.pem kube-proxy-key.pem
+        registry.pem registry-key.pem sa.key sa.pub
+    )
+    local cert missing_certs=""
+    for cert in "${required_certs[@]}"; do
+        [ -f "${cert}" ] || missing_certs+=" ${cert}"
+    done
+    if [ -z "${missing_certs}" ]; then
         note "certificates already exist, skip generation"
         cd ${run_path} || exit
         return 0
+    fi
+    if [ -f ca.pem ] || [ -f etcd-ca.pem ]; then
+        error "certificates incomplete (missing:${missing_certs}); remove ${pki_path} and retry"
     fi
     if ${pkg_path}/bin/cfssl gencert -initca ca-csr.json | ${pkg_path}/bin/cfssljson -bare ca; then
         success "k8s ca certificate created"

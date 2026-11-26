@@ -35,7 +35,7 @@
 ## 集群创建
 * 拷贝文件到部署节点
 * 修改config.ini文件中node_ip和node_hostname和其它配置
-* kubeproxy_mode选择iptables或nftables(默认nftables, 节点内核需 >= 5.13)
+* kubeproxy_mode支持iptables、nftables、ipvs(默认iptables; nftables节点内核需 >= 5.13)
 * 配置部署节点root免密登录所有节点
 * 执行 ./deploy.sh install
 * 与已有 Docker/containerd 共存时，K8s 使用独立的 `containerd-k8s.service`、
@@ -100,18 +100,18 @@
   留空()则只构建主包
 
 ## 软件列表(版本以config.ini为准)
-* etcd                      3.6.14
-* kubernetes                1.35.8
-* containerd                2.2.1   (随nerdctl-full捆绑)
-* nerdctl                   2.2.2
+* etcd                      3.6.15
+* kubernetes                1.35.9
+* containerd                (随nerdctl-full捆绑)
+* nerdctl                   2.3.5
 * cfssl                     1.6.5
-* k9s                       0.50.18
-* calico                    3.31.6
+* k9s                       0.51.0
+* calico                    3.32.2
 * coredns                   1.13.1
-* metrics-server            0.8.1
-* local-path-provisioner    0.0.34
-* registry                  2.8.3   (私有镜像仓库, 部署于首节点:5000)
-* haproxy                   3.2.13  (三master时的apiserver本地代理)
+* metrics-server            0.9.0
+* local-path-provisioner    0.0.36
+* registry                  3.1.2   (私有镜像仓库, 部署于首节点:5000)
+* haproxy                   3.2.16  (三master时的apiserver本地代理)
 * pause                     3.10.1
 
 ## 部署模式

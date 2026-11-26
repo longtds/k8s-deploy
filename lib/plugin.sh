@@ -56,6 +56,11 @@ function plugin_load() {
     local name=$1
     [[ "${name}" =~ ^[a-z0-9_-]+$ ]] || { _plugin_fail "invalid plugin name: ${name}" || return 1; return 1; }
 
+    # 防止前一个插件的元数据和钩子泄漏到当前插件
+    unset -f plugin_pre_install plugin_ready plugin_post_install plugin_pre_remove 2>/dev/null || true
+    unset plugin_name plugin_version plugin_description plugin_namespace
+    plugin_manifests=()
+
     plugin_dir="${run_path}/plugins/${name}"
     [ -d "${plugin_dir}" ] || { _plugin_fail "plugin '${name}' not found, copy its tgz to deploy dir and extract" || return 1; return 1; }
     [ -f "${plugin_dir}/plugin.conf" ] || { _plugin_fail "${plugin_dir}/plugin.conf not found" || return 1; return 1; }

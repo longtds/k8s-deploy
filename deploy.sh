@@ -11,10 +11,36 @@ for f in lib/common.sh config.ini lib/remote.sh lib/preflight.sh lib/system.sh l
     fi
 done
 
+usage() {
+    cat <<'EOF'
+Usage: ./deploy.sh <command>
+  install     Install the Kubernetes cluster.
+  addnode     Add nodes to the existing Kubernetes cluster.
+  plugin      Manage optional plugins: ./deploy.sh plugin list|install|remove|status [name]
+EOF
+}
+
+command=${1:-}
+case "${command}" in
+install | addnode)
+    [ $# -eq 1 ] || { usage; error "${command} takes no arguments"; }
+    ;;
+plugin) ;;
+"")
+    usage
+    exit 1
+    ;;
+*)
+    usage
+    error "unknown command: ${command}"
+    ;;
+esac
+
 # kube_token 为空(或仍为历史公开默认值)时, 按优先级取用/生成 token 并持久化到 pki/kube_token,
 # 后续 install/addnode 复用同一 token(apiserver token.csv 与 kubelet bootstrap kubeconfig 必须一致):
 #   config.ini 显式值 > pki/kube_token > 已有 kubelet-bootstrap.kubeconfig 中的 token(兼容旧版本安装的集群) > 随机生成
-if [ $# -eq 1 ] && { [ -z "${kube_token}" ] || [ "${kube_token}" == "e3b0c44298fc1c149afbf4c8996fb924" ]; }; then
+if [[ "${command}" == "install" || "${command}" == "addnode" ]] &&
+    { [ -z "${kube_token}" ] || [ "${kube_token}" == "e3b0c44298fc1c149afbf4c8996fb924" ]; }; then
     if [ -f ${pki_path}/kube_token ]; then
         kube_token=$(cat ${pki_path}/kube_token)
     elif [ -f ${pki_path}/kubelet-bootstrap.kubeconfig ]; then
@@ -42,65 +68,55 @@ node_ip_hostname=(${node_ip[@]} ${node_hostname[@]})
 addnode_ip_hostname=(${addnode_ip[@]} ${addnode_hostname[@]})
 registry=${node_ip[0]}:5000
 
-if [ $# -eq 0 ]; then
-    echo "Usage: ./k8s [command]
-  Commands:
-    install     Install the Kubernetes cluster.
-    addnode     Adding nodes to the existing Kubernetes cluster.
-    plugin      Manage optional plugins: ./deploy.sh plugin list|install|remove|status [name]
-    "
-fi
-
 # 可选插件管理(面向已部署集群): ./deploy.sh plugin <action> [name]
-if [ "$1" == "plugin" ]; then
+if [ "${command}" == "plugin" ]; then
     shift
     plugin_main "$@"
     exit $?
 fi
 
-if [ $# -eq 1 ]; then
-    if [ $1 == "install" ]; then
-        check_pkg
-        validate_config
-        check_existing_docker "${node_ip[@]}"
-        sync_deps "${node_ip[@]}"
-        install_deps "${node_ip[@]}"
-        check_node_pkg "${node_ip[@]}"
-        config_certs
-        config_system "${node_ip_hostname[@]}"
-        sync_hosts "${node_ip[@]}"
-        sync_certs "${node_ip[@]}"
-        sync_pkg "${node_ip[@]}"
-        config_etcd
-        config_apiserver
-        config_containerd "${node_ip[@]}"
-        config_apiproxy "${node_ip[@]}"
-        config_controller
-        config_scheduler
-        config_kubeconfig
-        config_kubelet "${node_ip_hostname[@]}"
-        config_kubeproxy "${node_ip[@]}"
-        config_registry
-        install_cni_plugin
-        install_coredns
-        install_metrics
-        install_localpath
-    fi
-
-    if [ $1 == "addnode" ]; then
-        check_pkg
-        validate_config
-        check_existing_docker "${addnode_ip[@]}"
-        sync_deps "${addnode_ip[@]}"
-        install_deps "${addnode_ip[@]}"
-        check_node_pkg "${addnode_ip[@]}"
-        config_system "${addnode_ip_hostname[@]}"
-        sync_hosts "${node_ip[@]}"
-        sync_certs "${addnode_ip[@]}"
-        sync_pkg "${addnode_ip[@]}"
-        config_containerd "${addnode_ip[@]}"
-        config_apiproxy "${addnode_ip[@]}"
-        config_kubelet "${addnode_ip_hostname[@]}"
-        config_kubeproxy "${addnode_ip[@]}"
-    fi
-fi
+case "${command}" in
+install)
+    check_pkg
+    validate_config
+    check_existing_docker "${node_ip[@]}"
+    sync_deps "${node_ip[@]}"
+    install_deps "${node_ip[@]}"
+    check_node_pkg "${node_ip[@]}"
+    config_certs
+    config_system "${node_ip_hostname[@]}"
+    sync_hosts "${node_ip[@]}"
+    sync_certs "${node_ip[@]}"
+    sync_pkg "${node_ip[@]}"
+    config_etcd
+    config_apiserver
+    config_containerd "${node_ip[@]}"
+    config_apiproxy "${node_ip[@]}"
+    config_controller
+    config_scheduler
+    config_kubeconfig
+    config_kubelet "${node_ip_hostname[@]}"
+    config_kubeproxy "${node_ip[@]}"
+    config_registry
+    install_cni_plugin
+    install_coredns
+    install_metrics
+    install_localpath
+    ;;
+addnode)
+    check_pkg
+    validate_config
+    check_existing_docker "${addnode_ip[@]}"
+    sync_deps "${addnode_ip[@]}"
+    install_deps "${addnode_ip[@]}"
+    check_node_pkg "${addnode_ip[@]}"
+    config_system "${addnode_ip_hostname[@]}"
+    sync_hosts "${node_ip[@]}"
+    sync_certs "${addnode_ip[@]}"
+    sync_pkg "${addnode_ip[@]}"
+    config_containerd "${addnode_ip[@]}"
+    config_apiproxy "${addnode_ip[@]}"
+    config_kubelet "${addnode_ip_hostname[@]}"
+    config_kubeproxy "${addnode_ip[@]}"
+    ;;
+esac

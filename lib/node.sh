@@ -8,24 +8,27 @@ function config_containerd() {
     local tmp_dir
     tmp_dir=$(mktemp -d /tmp/k8s-containerd.XXXXXX)
 
-    command1="/usr/local/bin/containerd config default > /tmp/config.toml"
+    local remote_config="/tmp/containerd-default.$$.toml"
+    command1="/usr/local/bin/containerd config default > ${remote_config}"
     # 生成或拉取失败都会立即中止(remote_* 内部 error 退出), 不会带着陈旧文件继续分发
     remote_exec ${args[0]} "${command1}"
-    remote_pull "${args[0]}" "/tmp/config.toml" "${tmp_dir}/config.toml"
+    remote_pull "${args[0]}" "${remote_config}" "${tmp_dir}/config.toml"
+    remote_exec "${args[0]}" "rm -f ${remote_config}"
     # 隔离 root/state/socket, 避免与已有 Docker 的 containerd 数据目录冲突
     # containerd config.toml 默认用单引号; socket 路径是硬编码的, 必须显式替换
     sed -i -e "s#^root = ['\"].*['\"]#root = '${containerd_root}'#" \
         -e "s#^state = ['\"].*['\"]#state = '${containerd_state}'#" \
         -e "s|/run/containerd/containerd.sock|${containerd_socket}|g" \
         -e "s|/run/containerd/containerd.sock.ttrpc|${containerd_state}/containerd.sock.ttrpc|g" \
-        -e "s#config_path = '/etc/containerd/certs.d:/etc/docker/certs.d'#config_path = '${containerd_certs_path}'#" \
+        -e "/\\[plugins\\..*\\.registry\\]/,/^$/ s#^[[:space:]]*config_path[[:space:]]*=.*#config_path = '${containerd_certs_path}'#" \
         -e "s#registry.k8s.io/pause:[0-9.]*#${registry}/k8s/pause:${pause_version}#g" \
         -e "s#level = ''#level = 'error'#g" \
         -e "s#device_ownership_from_security_context = false#device_ownership_from_security_context = true#g" \
         "${tmp_dir}/config.toml"
     grep -Fq "config_path = '${containerd_certs_path}'" "${tmp_dir}/config.toml" ||
         error "containerd config_path rewrite failed"
-    echo -e "server = \"https://${registry}\"\n\n[host.\"https://${registry}\"]\n  capabilities = [\"pull\", \"resolve\", \"push\"]\n  ca = \"${cert_path}/ca.pem\"" >"${tmp_dir}/hosts.toml"
+    printf 'server = "https://%s"\n\n[host."https://%s"]\n  capabilities = ["pull", "resolve", "push"]\n  ca = "%s/ca.pem"\n' \
+        "${registry}" "${registry}" "${cert_path}" >"${tmp_dir}/hosts.toml"
 
     # 基于 nerdctl-full 自带的 containerd.service 创建独立 unit, 避免与 Docker 的 containerd.service 冲突
     # 操作目标放在 /etc/systemd/system/, systemd 会优先于此路径
@@ -33,8 +36,8 @@ function config_containerd() {
 cp /usr/local/lib/systemd/system/containerd.service /etc/systemd/system/${containerd_service}.service 2>/dev/null \\
   || cp /usr/lib/systemd/system/containerd.service /etc/systemd/system/${containerd_service}.service
 # 显式加载 K8s 专用配置, 不读取 /etc/containerd/config.toml
-sed -i 's#^ExecStart=.*/containerd.*#ExecStart=/usr/local/bin/containerd --config ${containerd_config_path}#' /etc/systemd/system/${containerd_service}.service
-grep -Fq -- '--config ${containerd_config_path}' /etc/systemd/system/${containerd_service}.service || {
+sed -i 's#^ExecStart=.*/containerd.*#ExecStart=/usr/local/bin/containerd --config=${containerd_config_path}#' /etc/systemd/system/${containerd_service}.service
+grep -Fq -- '--config=${containerd_config_path}' /etc/systemd/system/${containerd_service}.service || {
   echo 'containerd-k8s.service does not use ${containerd_config_path}' >&2
   exit 1
 }

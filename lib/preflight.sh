@@ -22,33 +22,18 @@ function validate_config() {
 }
 
 function check_pkg() {
-    pkg_bin_list=(cfssl cfssljson etcd etcdctl kube-apiserver kube-controller-manager kube-scheduler kubelet kube-proxy kubectl)
-    pkg_yaml_list=(${coredns_file} ${localpath_file} ${metrics_file})
-    pkg_image_list=(${registry_file} ${haproxy_file} ${image_file})
-    pkg_tgz_list=(${nerdctl_file})
+    local -a check_items=(
+        "bin/cfssl" "bin/cfssljson" "bin/etcd" "bin/etcdctl"
+        "bin/kube-apiserver" "bin/kube-controller-manager" "bin/kube-scheduler"
+        "bin/kubelet" "bin/kube-proxy" "bin/kubectl"
+        "yaml/${coredns_file}" "yaml/${localpath_file}" "yaml/${metrics_file}" "yaml/${calico_file}"
+        "image/${registry_file}" "image/${haproxy_file}" "image/${image_file}"
+        "tgz/${nerdctl_file}"
+    )
+    local item
 
-    for i in ${pkg_bin_list[@]}; do
-        if [ ! -f ${pkg_path}/bin/${i} ]; then
-            error "${pkg_path}/bin/${i} not found"
-        fi
-    done
-
-    for i in ${pkg_yaml_list[@]}; do
-        if [ ! -f ${pkg_path}/yaml/${i} ]; then
-            error "${pkg_path}/yaml/${i} not found"
-        fi
-    done
-
-    for i in ${pkg_image_list[@]}; do
-        if [ ! -f ${pkg_path}/image/${i} ]; then
-            error "${pkg_path}/image/${i} not found"
-        fi
-    done
-
-    for i in ${pkg_tgz_list[@]}; do
-        if [ ! -f ${pkg_path}/tgz/${i} ]; then
-            error "${pkg_path}/tgz/${i} not found"
-        fi
+    for item in "${check_items[@]}"; do
+        [ -f "${pkg_path}/${item}" ] || error "${pkg_path}/${item} not found"
     done
 }
 
